@@ -1,0 +1,396 @@
+//@version=6
+// ─────────────────────────────────────────────────────────────────────────────
+// CMC · Signale nach Mathias (Coachings 03.11.–09.12.2026)
+//
+// Drei Strategien in einem Indikator:
+//   A) Fibonacci-Umkehr 1A / 1B / 1C  (Regel Nr. 2 + Einstieg 61,8–66,7 %)
+//   B) Daily VWAP First Touch (Short) – gedacht für M15
+//   C) EMA 9/21 mit Filter            – gedacht für H1 und höher
+//
+// Der Indikator handelt NICHT. Er zeichnet Signale und schickt per alert()
+// Einstieg, Stop, Ziele und Gründe an den Telegram-Bot.
+// ─────────────────────────────────────────────────────────────────────────────
+indicator("CMC · Signale nach Mathias", shorttitle="CMC Signale", overlay=true, max_labels_count=500)
+
+// ── Allgemein ────────────────────────────────────────────────────────────────
+grpG = "Allgemein"
+autoTF = input.bool(true, "Strategien automatisch nach Zeiteinheit", group=grpG, tooltip="An: Fibo-Umkehr bis 1h, VWAP First Touch nur auf 15m, EMA 9/21 ab 1h – so wie Mathias es beschreibt.")
+useFibo = input.bool(true, "A) Fibonacci-Umkehr 1A/1B/1C", group=grpG)
+useFT = input.bool(true, "B) Daily VWAP First Touch (Short)", group=grpG)
+useEMA = input.bool(true, "C) EMA 9/21 gefiltert", group=grpG)
+blockNews = input.bool(false, "Täglich 14:15–15:45 Uhr keine Signale (News-Regel)", group=grpG, tooltip="Mathias’ Regel für 14:30-Uhr-News. Nur einschalten, wenn du sie jeden Tag anwenden willst.")
+showSteps = input.bool(true, "Zwischenschritte im Chart anzeigen", group=grpG)
+
+// ── Struktur ─────────────────────────────────────────────────────────────────
+grpS = "Struktur (Hochs/Tiefs)"
+pivLen = input.int(4, "Swing-Stärke (Kerzen links und rechts)", minval=2, group=grpS, tooltip="Wie deutlich ein Hoch/Tief sein muss, um als signifikant zu zählen.")
+impBars = input.int(20, "Impuls: max. Kerzen vom Tief bis zum Bruch", minval=3, group=grpS)
+dpTol = input.float(0.6, "Double Print: max. Abstand der Tiefs (in ATR)", minval=0.1, step=0.1, group=grpS)
+dpBars = input.int(30, "Double Print: max. Kerzen zwischen den Tiefs", minval=3, group=grpS)
+
+// ── Fibonacci-Umkehr ─────────────────────────────────────────────────────────
+grpF = "A) Fibonacci-Umkehr"
+show1C = input.bool(true, "1C-Setups melden (1/3 Position)", group=grpF)
+early382 = input.bool(false, "Früheinstieg 38,2 % melden (nur 1A, 1/3)", group=grpF, tooltip="Mathias: nur für FOMO-Trader, schlechteres CRV.")
+needConfirm = input.bool(true, "Bestätigung in der Zone abwarten", group=grpF, tooltip="An: Signal erst, wenn in 61,8–66,7 % eine Reaktionskerze schließt (über dem Hoch der Vorkerze). Aus: Signal mit Limit bei 61,8 %, sobald die Zone erreicht ist.")
+zoneBars = input.int(40, "Setup verfällt nach Kerzen ohne Einstieg", minval=5, group=grpF)
+
+// ── VWAP First Touch ─────────────────────────────────────────────────────────
+grpV = "B) VWAP First Touch"
+ftConfirmBars = input.int(3, "Kerzen für die Ablehnung am VWAP", minval=1, group=grpV)
+
+// ── EMA ──────────────────────────────────────────────────────────────────────
+grpE = "C) EMA 9/21"
+lenFast = input.int(9, "EMA schnell", minval=1, group=grpE)
+lenSlow = input.int(21, "EMA langsam", minval=1, group=grpE)
+emaImpAtr = input.float(2.0, "Impuls: Mindeststrecke (in ATR)", minval=0.5, step=0.25, group=grpE)
+
+// ── Risiko ───────────────────────────────────────────────────────────────────
+grpR = "Risiko"
+slBuf = input.float(0.15, "Stop-Puffer hinter Tief/Hoch (in ATR)", minval=0.0, step=0.05, group=grpR)
+minCRV = input.float(1.0, "Mindest-CRV bis Ziel 1", minval=0.5, step=0.25, group=grpR)
+
+// ── Alarm ────────────────────────────────────────────────────────────────────
+grpA = "Alarm / Telegram"
+secret = input.string("HIER-DEIN-PASSWORT", "Webhook-Passwort (= WEBHOOK_SECRET bei Railway)", group=grpA, display=display.none)
+testEvery = input.bool(false, "TESTMODUS: bei jeder Kerze ein Testsignal senden", group=grpA)
+
+// ── Grundwerte ───────────────────────────────────────────────────────────────
+atr = ta.atr(14)
+tfMin = timeframe.in_seconds() / 60.0
+fiboOn = useFibo and (not autoTF or tfMin <= 60)
+ftOn = useFT and (not autoTF or tfMin == 15)
+emaOn = useEMA and (not autoTF or tfMin >= 60)
+hm = hour(time, "Europe/Berlin") * 100 + minute(time, "Europe/Berlin")
+blocked = blockNews and hm >= 1415 and hm < 1545
+
+f_num(float x) =>
+    str.tostring(x, format.mintick)
+
+f_opt(float x) =>
+    na(x) ? "" : str.tostring(x, format.mintick)
+
+f_json(string strat, string setup, string side, string typ, float entry, float sl, float tp1, float tp2, float tp3, string anteil, string extra) =>
+    s = "{\"secret\":\"" + secret + "\""
+    s := s + ",\"strategie\":\"" + strat + "\",\"setup\":\"" + setup + "\",\"richtung\":\"" + side + "\",\"typ\":\"" + typ + "\""
+    s := s + ",\"symbol\":\"" + syminfo.ticker + "\",\"tf\":\"" + timeframe.period + "\""
+    s := s + ",\"einstieg\":\"" + f_num(entry) + "\",\"stop\":\"" + f_num(sl) + "\""
+    s := s + ",\"tp1\":\"" + f_opt(tp1) + "\",\"tp2\":\"" + f_opt(tp2) + "\",\"tp3\":\"" + f_opt(tp3) + "\""
+    s := s + ",\"anteil\":\"" + anteil + "\"" + extra + "}"
+    s
+
+f_kv(string k, float v) =>
+    ",\"" + k + "\":\"" + f_num(v) + "\""
+
+f_kb(string k, bool v) =>
+    ",\"" + k + "\":" + (v ? "true" : "false")
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A) Fibonacci-Umkehr – Logik für LONG. Für SHORT wird dieselbe Funktion mit
+//    gespiegelten Kursen aufgerufen (Hoch ↔ Tief, Vorzeichen umgedreht).
+//    1. Tieferes Tief unter das Vortief (Liquidität abgeholt)
+//    2. Impulsiver Bruch über das Hoch, das dieses Tief verursacht hat
+//       Double Print + ohne Zwischenkorrektur = 1A, mit Zwischenkorrektur = 1B,
+//       ohne Double Print = 1C
+//    3. Korrektiver Rücklauf in 61,8–66,7 % (+ optional Reaktionskerze)
+// ─────────────────────────────────────────────────────────────────────────────
+f_fibo(float H, float L, float C, float O, float atrv, bool allow1C) =>
+    ph = ta.pivothigh(H, pivLen, pivLen)
+    pl = ta.pivotlow(L, pivLen, pivLen)
+    hhRecent = ta.highest(H, pivLen)
+    var float lastPH = na
+    var int lastPHbar = na
+    var float lastPL = na
+    var int lastPLbar = na
+    var int st = 0
+    var float sLow = na
+    var int sLowBar = na
+    var float sPrevLow = na
+    var float sRef = na
+    var bool sDP = false
+    var float runHigh = na
+    var float maxPB = 0.0
+    var string sCls = ""
+    var float legHigh = na
+    var int brkBar = na
+    var float retLow = na
+    var bool earlyDone = false
+    bool sig = false
+    bool early = false
+    bool armed = false
+
+    if not na(ph)
+        lastPH := ph
+        lastPHbar := bar_index - pivLen
+
+    if not na(pl)
+        plBar = bar_index - pivLen
+        if st <= 1 and not na(lastPL) and not na(lastPH) and pl < lastPL and lastPHbar > lastPLbar
+            st := 1
+            sLow := pl
+            sLowBar := plBar
+            sPrevLow := lastPL
+            sRef := lastPH
+            sDP := lastPL - pl <= dpTol * atrv and plBar - lastPLbar <= dpBars
+            runHigh := hhRecent
+            maxPB := 0.0
+        lastPL := pl
+        lastPLbar := plBar
+
+    if st == 1
+        if L < sLow
+            st := 0
+        else
+            leg0 = runHigh - sLow
+            if leg0 >= atrv
+                maxPB := math.max(maxPB, (runHigh - L) / leg0)
+            runHigh := math.max(runHigh, H)
+            if C > sRef
+                bars = bar_index - sLowBar
+                imp = maxPB < 0.382 and bars <= impBars
+                sCls := sDP ? (imp ? "1A" : "1B") : "1C"
+                if sCls == "1C" and not allow1C
+                    st := 0
+                else
+                    st := 2
+                    legHigh := runHigh
+                    brkBar := bar_index
+                    earlyDone := false
+                    armed := true
+            else if bar_index - sLowBar > impBars * 3
+                st := 0
+    else if st == 2
+        legHigh := math.max(legHigh, H)
+        leg = legHigh - sLow
+        z382 = legHigh - 0.382 * leg
+        z618 = legHigh - 0.618 * leg
+        z786 = legHigh - 0.786 * leg
+        if L < sLow or bar_index - brkBar > zoneBars
+            st := 0
+        else
+            if sCls == "1A" and not earlyDone and L <= z382
+                early := true
+                earlyDone := true
+            if L <= z618
+                retLow := L
+                if C < z786
+                    st := 0
+                else if not needConfirm
+                    sig := true
+                    st := 0
+                else if C > O and C > H[1]
+                    sig := true
+                    st := 0
+                else
+                    st := 3
+    else if st == 3
+        leg = legHigh - sLow
+        z786 = legHigh - 0.786 * leg
+        retLow := math.min(retLow, L)
+        if L < sLow or C < z786 or H > legHigh or bar_index - brkBar > zoneBars
+            st := 0
+        else if C > O and C > H[1]
+            sig := true
+            st := 0
+
+    [sig, early, armed, sCls, sLow, sPrevLow, sRef, legHigh, sDP, retLow, maxPB]
+
+[fL_sig, fL_early, fL_armed, fL_cls, fL_low, fL_prev, fL_ref, fL_high, fL_dp, fL_ret, fL_pb] = f_fibo(high, low, close, open, atr, show1C)
+[fS_sig, fS_early, fS_armed, fS_cls, fS_lowM, fS_prevM, fS_refM, fS_highM, fS_dp, fS_retM, fS_pb] = f_fibo(-low, -high, -close, -open, atr, show1C)
+
+f_anteil(string cls) =>
+    cls == "1A" ? "1/1" : cls == "1B" ? "2/3" : "1/3"
+
+// LONG
+if fiboOn and showSteps and fL_armed
+    label.new(bar_index, high, fL_cls + " Bruch ✓\nwarte auf 61,8–66,7 %", style=label.style_label_down, color=color.new(#1F6E59, 40), textcolor=color.white, size=size.tiny)
+
+if fiboOn and fL_sig and not blocked
+    leg = fL_high - fL_low
+    entry = needConfirm ? close : fL_high - 0.618 * leg
+    sl = fL_low - slBuf * atr
+    tp1 = fL_high
+    tp2 = fL_ret + leg
+    tp3 = fL_ret + 1.618 * leg
+    if entry > sl and (tp1 - entry) / (entry - sl) >= minCRV
+        extra = f_kv("tief", fL_low) + f_kv("vortief", fL_prev) + f_kv("bruch", fL_ref) + f_kv("hoch", fL_high) + f_kv("zone_oben", fL_high - 0.618 * leg) + f_kv("zone_unten", fL_high - 0.667 * leg) + f_kv("ungueltig", fL_high - 0.786 * leg) + f_kb("double_print", fL_dp) + f_kb("zwischenkorrektur", fL_pb >= 0.382) + f_kb("bestaetigt", needConfirm)
+        label.new(bar_index, low, fL_cls + " LONG\nE " + f_num(entry) + "\nSL " + f_num(sl) + "\nTP1 " + f_num(tp1), style=label.style_label_up, color=#1F6E59, textcolor=color.white, size=size.small)
+        alert(f_json("FIBO", fL_cls, "LONG", needConfirm ? "markt" : "limit", entry, sl, tp1, tp2, tp3, f_anteil(fL_cls), extra), alert.freq_once_per_bar_close)
+
+if fiboOn and early382 and fL_early and not blocked
+    leg = fL_high - fL_low
+    entry = fL_high - 0.382 * leg
+    sl = fL_low - slBuf * atr
+    extra = f_kv("tief", fL_low) + f_kv("vortief", fL_prev) + f_kv("bruch", fL_ref) + f_kv("hoch", fL_high) + f_kv("zone_oben", fL_high - 0.618 * leg) + f_kv("zone_unten", fL_high - 0.667 * leg) + f_kv("ungueltig", fL_high - 0.786 * leg) + f_kb("double_print", fL_dp) + f_kb("zwischenkorrektur", false) + f_kb("bestaetigt", false)
+    label.new(bar_index, low, "1A früh 38,2", style=label.style_label_up, color=color.new(#1F6E59, 50), textcolor=color.white, size=size.tiny)
+    alert(f_json("FIBO", "1A", "LONG", "frueh", entry, sl, entry + leg, entry + 1.618 * leg, entry + 2.0 * leg, "1/3", extra), alert.freq_once_per_bar_close)
+
+// SHORT (gespiegelte Werte zurückrechnen)
+fS_low = -fS_lowM
+fS_prev = -fS_prevM
+fS_ref = -fS_refM
+fS_high = -fS_highM
+fS_ret = -fS_retM
+
+if fiboOn and showSteps and fS_armed
+    label.new(bar_index, low, fS_cls + " Bruch ✓\nwarte auf 61,8–66,7 %", style=label.style_label_up, color=color.new(#A63D2A, 40), textcolor=color.white, size=size.tiny)
+
+if fiboOn and fS_sig and not blocked
+    leg = fS_low - fS_high
+    entry = needConfirm ? close : fS_high + 0.618 * leg
+    sl = fS_low + slBuf * atr
+    tp1 = fS_high
+    tp2 = fS_ret - leg
+    tp3 = fS_ret - 1.618 * leg
+    if entry < sl and (entry - tp1) / (sl - entry) >= minCRV
+        extra = f_kv("tief", fS_low) + f_kv("vortief", fS_prev) + f_kv("bruch", fS_ref) + f_kv("hoch", fS_high) + f_kv("zone_oben", fS_high + 0.667 * leg) + f_kv("zone_unten", fS_high + 0.618 * leg) + f_kv("ungueltig", fS_high + 0.786 * leg) + f_kb("double_print", fS_dp) + f_kb("zwischenkorrektur", fS_pb >= 0.382) + f_kb("bestaetigt", needConfirm)
+        label.new(bar_index, high, fS_cls + " SHORT\nE " + f_num(entry) + "\nSL " + f_num(sl) + "\nTP1 " + f_num(tp1), style=label.style_label_down, color=#A63D2A, textcolor=color.white, size=size.small)
+        alert(f_json("FIBO", fS_cls, "SHORT", needConfirm ? "markt" : "limit", entry, sl, tp1, tp2, tp3, f_anteil(fS_cls), extra), alert.freq_once_per_bar_close)
+
+if fiboOn and early382 and fS_early and not blocked
+    leg = fS_low - fS_high
+    entry = fS_high + 0.382 * leg
+    sl = fS_low + slBuf * atr
+    extra = f_kv("tief", fS_low) + f_kv("vortief", fS_prev) + f_kv("bruch", fS_ref) + f_kv("hoch", fS_high) + f_kv("zone_oben", fS_high + 0.667 * leg) + f_kv("zone_unten", fS_high + 0.618 * leg) + f_kv("ungueltig", fS_high + 0.786 * leg) + f_kb("double_print", fS_dp) + f_kb("zwischenkorrektur", false) + f_kb("bestaetigt", false)
+    label.new(bar_index, high, "1A früh 38,2", style=label.style_label_down, color=color.new(#A63D2A, 50), textcolor=color.white, size=size.tiny)
+    alert(f_json("FIBO", "1A", "SHORT", "frueh", entry, sl, entry - leg, entry - 1.618 * leg, entry - 2.0 * leg, "1/3", extra), alert.freq_once_per_bar_close)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// B) Daily VWAP First Touch (Short)
+//    Nach 00:00 Uhr (Berlin) tieferes Tief → erster Rücklauf von unten an den
+//    Tages-VWAP → Ablehnungskerze schließt wieder darunter → Short.
+// ─────────────────────────────────────────────────────────────────────────────
+dBerlin = dayofmonth(time, "Europe/Berlin")
+newDay = bar_index == 0 or dBerlin != nz(dBerlin[1])
+dvwap = ta.vwap(hlc3, newDay)
+plot(ftOn ? dvwap : na, "Daily VWAP", color=color.new(color.white, 0), linewidth=2)
+
+var float dLow = na
+var int ftSt = 0
+var float ftHigh = na
+var int ftTouchBar = na
+bool ftSig = false
+if newDay
+    dLow := low
+    ftSt := 0
+else
+    if low < dLow
+        dLow := low
+        if ftSt == 0
+            ftSt := 1
+if ftSt == 1 and not na(dvwap) and high >= dvwap and close[1] < dvwap[1]
+    ftSt := 2
+    ftHigh := high
+    ftTouchBar := bar_index
+else if ftSt == 2
+    ftHigh := math.max(ftHigh, high)
+if ftSt == 2
+    if close < dvwap and close < open
+        ftSig := true
+        ftSt := 3
+    else if bar_index - ftTouchBar >= ftConfirmBars or close > dvwap + 0.5 * atr
+        ftSt := 3
+
+if ftOn and ftSig and not blocked
+    entry = close
+    sl = ftHigh + slBuf * atr
+    risk = sl - entry
+    if risk > 0 and dLow < entry and (entry - dLow) / risk >= minCRV
+        extra = f_kv("vwap", dvwap) + f_kv("tagestief", dLow) + f_kv("beruehrung", ftHigh)
+        label.new(bar_index, high, "FT SHORT\nE " + f_num(entry) + "\nSL " + f_num(sl), style=label.style_label_down, color=#A63D2A, textcolor=color.white, size=size.small)
+        alert(f_json("VWAP_FT", "First Touch", "SHORT", "markt", entry, sl, dLow, dLow - risk, dLow - 2.0 * risk, "1/1", extra), alert.freq_once_per_bar_close)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// C) EMA 9/21 mit Mathias’ Filter
+//    tieferes Tief → impulsives höheres Hoch → erster Retest der EMA-Zone
+// ─────────────────────────────────────────────────────────────────────────────
+emaF = ta.ema(close, lenFast)
+emaS = ta.ema(close, lenSlow)
+plot(emaOn ? emaF : na, "EMA 9", color=#E8A33D, linewidth=2)
+plot(emaOn ? emaS : na, "EMA 21", color=#3B82F6, linewidth=2)
+ePH = ta.pivothigh(high, pivLen, pivLen)
+ePL = ta.pivotlow(low, pivLen, pivLen)
+eCrossUp = ta.crossover(emaF, emaS)
+eCrossDn = ta.crossunder(emaF, emaS)
+
+var float eLastPH = na
+var float eLastPL = na
+var int elState = 0
+var float elLow = na
+var int elLowBar = na
+var float elRef = na
+var bool elAway = false
+var int esState = 0
+var float esHigh = na
+var int esHighBar = na
+var float esRef = na
+var bool esAway = false
+
+if not na(ePL)
+    if not na(eLastPL) and not na(eLastPH) and ePL < eLastPL
+        elState := 1
+        elLow := ePL
+        elLowBar := bar_index - pivLen
+        elRef := eLastPH
+        elAway := false
+    eLastPL := ePL
+if not na(ePH)
+    if not na(eLastPH) and not na(eLastPL) and ePH > eLastPH
+        esState := 1
+        esHigh := ePH
+        esHighBar := bar_index - pivLen
+        esRef := eLastPL
+        esAway := false
+    eLastPH := ePH
+
+bool eLong = false
+if elState == 1
+    if low < elLow or bar_index - elLowBar > impBars
+        elState := 0
+    else if close > elRef and close - elLow >= emaImpAtr * atr
+        elState := 2
+else if elState == 2
+    if low < elLow or (elAway and eCrossDn)
+        elState := 0
+    else if elAway and emaF > emaS and low <= emaF and close > emaS
+        eLong := true
+        elState := 0
+    else if low > emaF
+        elAway := true
+
+bool eShort = false
+if esState == 1
+    if high > esHigh or bar_index - esHighBar > impBars
+        esState := 0
+    else if close < esRef and esHigh - close >= emaImpAtr * atr
+        esState := 2
+else if esState == 2
+    if high > esHigh or (esAway and eCrossUp)
+        esState := 0
+    else if esAway and emaF < emaS and high >= emaF and close < emaS
+        eShort := true
+        esState := 0
+    else if high < emaF
+        esAway := true
+
+if emaOn and eLong and not blocked
+    entry = close
+    sl = emaS - slBuf * atr
+    risk = entry - sl
+    if risk > 0
+        extra = f_kv("tief", elLow) + f_kv("bruch", elRef) + f_kv("ema9", emaF) + f_kv("ema21", emaS)
+        label.new(bar_index, low, "EMA LONG\nE " + f_num(entry) + "\nSL " + f_num(sl), style=label.style_label_up, color=#1F6E59, textcolor=color.white, size=size.small)
+        alert(f_json("EMA", "EMA 9/21", "LONG", "markt", entry, sl, entry + 2.0 * risk, entry + 3.0 * risk, float(na), "1/1", extra), alert.freq_once_per_bar_close)
+
+if emaOn and eShort and not blocked
+    entry = close
+    sl = emaS + slBuf * atr
+    risk = sl - entry
+    if risk > 0
+        extra = f_kv("tief", esHigh) + f_kv("bruch", esRef) + f_kv("ema9", emaF) + f_kv("ema21", emaS)
+        label.new(bar_index, high, "EMA SHORT\nE " + f_num(entry) + "\nSL " + f_num(sl), style=label.style_label_down, color=#A63D2A, textcolor=color.white, size=size.small)
+        alert(f_json("EMA", "EMA 9/21", "SHORT", "markt", entry, sl, entry - 2.0 * risk, entry - 3.0 * risk, float(na), "1/1", extra), alert.freq_once_per_bar_close)
+
+// ── Testmodus ────────────────────────────────────────────────────────────────
+if testEvery
+    alert(f_json("TEST", "Verbindungstest", "LONG", "markt", close, close - atr, close + atr, close + 2.0 * atr, float(na), "1/1", ""), alert.freq_once_per_bar_close)

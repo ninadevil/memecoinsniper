@@ -1,0 +1,155 @@
+//@version=6
+// ─────────────────────────────────────────────────────────────────────────────
+// CMC · EMA 9/21 gefiltert – nach Mathias (Coaching 09.12.2026)
+//
+// Regeln:
+//   1. Signifikantes tieferes Tief (Long) bzw. höheres Hoch (Short)
+//   2. Impulsive Bewegung, die ein höheres Hoch über das vorherige Hoch setzt
+//      (Short: tieferes Tief unter das vorherige Tief)
+//   3. Einstieg beim ERSTEN Retest der EMA-Zone (EMA 9 über/unter EMA 21)
+//   Stop-Loss hinter der EMA 21. Für H1 oder H4, Haltedauer ca. 3–5 Tage.
+//
+// Der Indikator handelt NICHT selbst. Er zeichnet Signale und löst einen
+// Alarm aus, den der Telegram-Bot weiterleitet.
+// ─────────────────────────────────────────────────────────────────────────────
+indicator("CMC · EMA 9/21 gefiltert (Mathias)", shorttitle="EMA 9/21 CMC", overlay=true, max_labels_count=500)
+
+// ── Einstellungen ────────────────────────────────────────────────────────────
+grpE = "EMAs"
+lenFast = input.int(9, "EMA schnell", minval=1, group=grpE)
+lenSlow = input.int(21, "EMA langsam", minval=1, group=grpE)
+
+grpF = "Filter nach Mathias"
+useFilter = input.bool(true, "Filter verwenden (aus = jedes Cross melden)", group=grpF, tooltip="Mathias: Direkt beim Cross einsteigen erreicht nicht denselben Profitfaktor. Lass den Filter an.")
+pivLen = input.int(5, "Swing-Stärke (Kerzen links und rechts)", minval=2, group=grpF, tooltip="Wie viele Kerzen links und rechts höher (bzw. tiefer) sein müssen, damit ein Tief/Hoch als signifikant zählt. Größer = weniger, aber deutlichere Swings.")
+impAtr = input.float(2.0, "Impuls: Mindeststrecke vom Tief (in ATR)", minval=0.5, step=0.25, group=grpF, tooltip="So weit muss der Kurs vom tieferen Tief aus steigen, damit die Bewegung als impulsiv gilt.")
+impBars = input.int(15, "Impuls: max. Kerzen vom Tief bis zum Ausbruch", minval=3, group=grpF, tooltip="Dauert es länger, gilt die Bewegung als korrektiv und das Setup verfällt.")
+showSteps = input.bool(true, "Zwischenschritte im Chart anzeigen", group=grpF)
+
+grpR = "Risiko"
+stopAtr = input.float(0.25, "Stop-Puffer hinter EMA 21 (in ATR)", minval=0.0, step=0.05, group=grpR)
+rrTarget = input.float(2.0, "Ziel in R (CRV)", minval=1.0, step=0.5, group=grpR, tooltip="Mathias: CRV mindestens 1:2. Die externe Liquidität im Chart selbst prüfen.")
+
+grpA = "Alarm / Telegram"
+secret = input.string("HIER-DEIN-PASSWORT", "Webhook-Passwort (= WEBHOOK_SECRET bei Railway)", group=grpA, display=display.none)
+testEvery = input.bool(false, "TESTMODUS: bei jeder Kerze ein Testsignal senden", group=grpA, tooltip="Nur zum Prüfen der Verbindung! Danach wieder ausschalten und den Alarm neu anlegen.")
+
+// ── Berechnungen ─────────────────────────────────────────────────────────────
+emaF = ta.ema(close, lenFast)
+emaS = ta.ema(close, lenSlow)
+atr = ta.atr(14)
+ph = ta.pivothigh(high, pivLen, pivLen)
+pl = ta.pivotlow(low, pivLen, pivLen)
+crossUp = ta.crossover(emaF, emaS)
+crossDn = ta.crossunder(emaF, emaS)
+
+plot(emaF, "EMA 9", color=#E8A33D, linewidth=2)
+plot(emaS, "EMA 21", color=#3B82F6, linewidth=2)
+
+// Letzte bestätigte Swing-Punkte
+var float lastPH = na
+var float lastPL = na
+
+// LONG-Zustand: 0 = warten, 1 = tieferes Tief da, 2 = Impuls bestätigt, warte auf Retest
+var int lState = 0
+var float lLow = na
+var int lLowBar = na
+var float lRef = na
+var bool lAway = false
+
+// SHORT-Zustand: 0 = warten, 1 = höheres Hoch da, 2 = Impuls bestätigt, warte auf Retest
+var int sState = 0
+var float sHigh = na
+var int sHighBar = na
+var float sRef = na
+var bool sAway = false
+
+// ── Schritt 1: neue Swing-Punkte ─────────────────────────────────────────────
+if not na(pl)
+    if not na(lastPL) and not na(lastPH) and pl < lastPL
+        lState := 1
+        lLow := pl
+        lLowBar := bar_index - pivLen
+        lRef := lastPH
+        lAway := false
+        if showSteps
+            label.new(bar_index - pivLen, pl, "1 · tieferes Tief", style=label.style_label_up, color=color.new(#1F6E59, 60), textcolor=color.white, size=size.tiny)
+    lastPL := pl
+
+if not na(ph)
+    if not na(lastPH) and not na(lastPL) and ph > lastPH
+        sState := 1
+        sHigh := ph
+        sHighBar := bar_index - pivLen
+        sRef := lastPL
+        sAway := false
+        if showSteps
+            label.new(bar_index - pivLen, ph, "1 · höheres Hoch", style=label.style_label_down, color=color.new(#A63D2A, 60), textcolor=color.white, size=size.tiny)
+    lastPH := ph
+
+// ── LONG: Schritt 2 (Impuls) und Schritt 3 (erster Retest) ───────────────────
+longSig = false
+if lState == 1
+    if low < lLow or bar_index - lLowBar > impBars
+        lState := 0
+    else if close > lRef and close - lLow >= impAtr * atr
+        lState := 2
+        lAway := false
+        if showSteps
+            label.new(bar_index, high, "2 · Impuls ✓ – warte auf Retest", style=label.style_label_down, color=color.new(#1F6E59, 40), textcolor=color.white, size=size.tiny)
+else if lState == 2
+    if low < lLow or (lAway and crossDn)
+        lState := 0
+    else if lAway and emaF > emaS and low <= emaF and close > emaS
+        longSig := true
+        lState := 0
+    else if low > emaF
+        lAway := true
+
+// ── SHORT: Schritt 2 (Impuls) und Schritt 3 (erster Retest) ──────────────────
+shortSig = false
+if sState == 1
+    if high > sHigh or bar_index - sHighBar > impBars
+        sState := 0
+    else if close < sRef and sHigh - close >= impAtr * atr
+        sState := 2
+        sAway := false
+        if showSteps
+            label.new(bar_index, low, "2 · Impuls ✓ – warte auf Retest", style=label.style_label_up, color=color.new(#A63D2A, 40), textcolor=color.white, size=size.tiny)
+else if sState == 2
+    if high > sHigh or (sAway and crossUp)
+        sState := 0
+    else if sAway and emaF < emaS and high >= emaF and close < emaS
+        shortSig := true
+        sState := 0
+    else if high < emaF
+        sAway := true
+
+// Ohne Filter: jedes Cross
+longFinal = useFilter ? longSig : crossUp
+shortFinal = useFilter ? shortSig : crossDn
+
+// ── Stop, Ziel, Alarm ────────────────────────────────────────────────────────
+lStop = emaS - stopAtr * atr
+lTgt = close + rrTarget * (close - lStop)
+sStop = emaS + stopAtr * atr
+sTgt = close - rrTarget * (sStop - close)
+
+f_num(float x) =>
+    str.tostring(x, format.mintick)
+
+f_msg(string side, float entry, float stop, float tgt) =>
+    "{\"secret\":\"" + secret + "\",\"strategie\":\"EMA 9/21\",\"gefiltert\":" + (useFilter ? "true" : "false") + ",\"symbol\":\"" + syminfo.ticker + "\",\"boerse\":\"" + syminfo.prefix + "\",\"tf\":\"" + timeframe.period + "\",\"richtung\":\"" + side + "\",\"einstieg\":\"" + f_num(entry) + "\",\"stop\":\"" + f_num(stop) + "\",\"ziel\":\"" + f_num(tgt) + "\",\"ema9\":\"" + f_num(emaF) + "\",\"ema21\":\"" + f_num(emaS) + "\"}"
+
+if longFinal and close > lStop
+    label.new(bar_index, low, "LONG\nStop " + f_num(lStop) + "\nZiel " + f_num(lTgt), style=label.style_label_up, color=#1F6E59, textcolor=color.white, size=size.small)
+    alert(f_msg("LONG", close, lStop, lTgt), alert.freq_once_per_bar_close)
+
+if testEvery
+    tStop = close - atr
+    tTgt = close + 2 * atr
+    alert("{\"secret\":\"" + secret + "\",\"strategie\":\"VERBINDUNGSTEST\",\"gefiltert\":false,\"symbol\":\"TEST-" + syminfo.ticker + "\",\"tf\":\"" + timeframe.period + "\",\"richtung\":\"LONG\",\"einstieg\":\"" + f_num(close) + "\",\"stop\":\"" + f_num(tStop) + "\",\"ziel\":\"" + f_num(tTgt) + "\"}", alert.freq_once_per_bar_close)
+
+if shortFinal and close < sStop
+    label.new(bar_index, high, "SHORT\nStop " + f_num(sStop) + "\nZiel " + f_num(sTgt), style=label.style_label_down, color=#A63D2A, textcolor=color.white, size=size.small)
+    alert(f_msg("SHORT", close, sStop, sTgt), alert.freq_once_per_bar_close)
